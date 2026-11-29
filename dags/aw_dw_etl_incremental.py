@@ -4,17 +4,18 @@
 Pipeline ETL **incremental** que popula o Data Warehouse (Star Schema) a partir do
 OLTP AdventureWorks.
 
-Estratégia incremental: *high-water mark* por entidade, baseada na coluna
-`modifieddate` do OLTP e armazenada em `etl_control.watermark`.
+Estratégia incremental: *high-water mark* (checkpoint) por entidade, baseada na
+coluna `modifieddate` do OLTP e armazenada em `etl_control.watermark`.
 
-Fluxo:
-1. `preparar_dim_tempo` - garante a dimensão tempo (idempotente);
-2. `extracao.*` - extrai do OLTP somente linhas com `modifieddate > watermark`
+Grupos de tarefas:
+1. `preparacao` - verifica a origem (OLTP), a estrutura do DW e os checkpoints do ETL;
+2. `extracao` - extrai do OLTP somente linhas com `modifieddate > watermark`
    e grava o delta nas tabelas `staging.stg_*` (COPY);
-3. `carga_dimensoes.*` - upsert nas dimensões (SCD1; `dim_produto` em SCD2);
-4. `carregar_fato_vendas` - lookup de chaves substitutas e upsert na fato;
-5. `validar_qualidade` - verificações de integridade da carga;
-6. `atualizar_watermarks` - avança os watermarks e grava o log (só após sucesso).
+3. `dimensoes` - upsert nas dimensões (SCD1; `dim_produto` em SCD2) e dimensão data;
+4. `fato` - lookup das chaves substitutas e upsert na fato;
+5. `qualidade` - valida datas, cabeçalhos/itens dos pedidos e checkpoints;
+6. `atualizar_watermarks` - avança os checkpoints e grava o log (só após a validação);
+7. `gerar_evidencias` - resume a execução (linhas por entidade e totais do DW).
 """
 from __future__ import annotations
 
@@ -24,9 +25,8 @@ from contextlib import closing
 from pathlib import Path
 
 import pendulum
-from airflow.providers.common.sql.operators.sql import SQLExecuteQueryOperator
+from airflow.providers.common.sql.operators.sql import SQLCheckOperator, SQLExecuteQueryOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
-from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk import TaskGroup, dag, get_current_context, task
 
 log = logging.getLogger(__name__)
@@ -35,8 +35,60 @@ SQL_DIR = Path("/opt/airflow/sql")
 OLTP_CONN_ID = "aw_oltp"
 DW_CONN_ID = "aw_dw"
 
-DIMENSOES = ["cliente", "produto", "territorio", "vendedor", "promocao"]
-ENTIDADES = DIMENSOES + ["vendas"]
+DIMENSOES = ["vendedor", "cliente", "produto", "territorio", "promocao"]
+ENTIDADES = ["vendedor", "cliente", "vendas", "produto", "territorio", "promocao"]
+
+# --- Verificações da preparação (SQLCheckOperator falha se alguma coluna vier falsa) ---
+SQL_VERIFICAR_ORIGEM = """
+SELECT (SELECT count(*) FROM sales.salesorderheader) > 0 AS existem_pedidos,
+       (SELECT count(*) FROM sales.salesorderdetail) > 0 AS existem_itens,
+       (SELECT count(*) FROM production.product)     > 0 AS existem_produtos,
+       (SELECT count(*) FROM sales.customer)         > 0 AS existem_clientes
+"""
+
+SQL_VERIFICAR_DW = """
+SELECT count(*) FILTER (WHERE table_schema = 'dw')      = 7 AS tabelas_dw_ok,
+       count(*) FILTER (WHERE table_schema = 'staging') = 6 AS tabelas_staging_ok
+FROM information_schema.tables
+WHERE table_type = 'BASE TABLE'
+  AND table_schema IN ('dw', 'staging')
+"""
+
+SQL_VERIFICAR_ETL = """
+SELECT count(*) = 6                        AS checkpoints_cadastrados,
+       bool_and(ultimo_valor IS NOT NULL)  AS checkpoints_preenchidos,
+       bool_and(ultimo_valor <= now())     AS checkpoints_nao_futuros
+FROM etl_control.watermark
+"""
+
+# --- Validações de qualidade ---
+SQL_VALIDAR_DATAS = """
+SELECT count(*) FILTER (WHERE f.sk_data_pedido = -1) = 0
+           AS todos_itens_com_data_pedido,
+       count(*) FILTER (WHERE f.sk_data_envio <> -1 AND f.sk_data_envio < f.sk_data_pedido) = 0
+           AS envio_nao_anterior_ao_pedido,
+       count(*) FILTER (WHERE f.sk_data_vencimento < f.sk_data_pedido) = 0
+           AS vencimento_nao_anterior_ao_pedido
+FROM dw.fato_vendas f
+JOIN staging.stg_vendas s ON s.item_pedido_id = f.item_pedido_id
+"""
+
+SQL_VALIDAR_CABECALHOS = """
+SELECT
+  (SELECT count(*) FROM staging.stg_vendas s
+     LEFT JOIN dw.fato_vendas f ON f.item_pedido_id = s.item_pedido_id
+    WHERE f.item_pedido_id IS NULL) = 0                          AS todos_itens_carregados,
+  (SELECT count(*) FROM (SELECT DISTINCT pedido_id FROM staging.stg_vendas) p
+     WHERE NOT EXISTS (SELECT 1 FROM dw.fato_vendas f
+                        WHERE f.pedido_id = p.pedido_id)) = 0    AS todos_pedidos_com_itens,
+  (SELECT count(*) FROM dw.fato_vendas f
+     JOIN staging.stg_vendas s ON s.item_pedido_id = f.item_pedido_id
+    WHERE f.sk_produto = -1 OR f.sk_cliente = -1) = 0            AS itens_com_produto_e_cliente,
+  (SELECT count(*) FROM dw.fato_vendas WHERE valor_liquido < 0) = 0 AS sem_valor_negativo,
+  (SELECT count(*) FROM (SELECT produto_id FROM dw.dim_produto
+                          WHERE registro_atual GROUP BY produto_id
+                         HAVING count(*) > 1) x) = 0             AS scd2_uma_versao_atual
+"""
 
 
 @task
@@ -85,41 +137,19 @@ def extrair(entidade: str) -> dict:
 
 
 @task
-def validar_qualidade() -> None:
-    """Regras de qualidade: falha a DAG (e não avança watermark) se houver inconsistência."""
-    dw = PostgresHook(postgres_conn_id=DW_CONN_ID)
-    regras = {
-        "itens da staging ausentes na fato": """
-            SELECT count(*) FROM staging.stg_vendas s
-            LEFT JOIN dw.fato_vendas f ON f.item_pedido_id = s.item_pedido_id
-            WHERE f.item_pedido_id IS NULL""",
-        "itens da carga sem produto (sk_produto = -1)": """
-            SELECT count(*) FROM dw.fato_vendas f
-            JOIN staging.stg_vendas s ON s.item_pedido_id = f.item_pedido_id
-            WHERE f.sk_produto = -1""",
-        "itens da carga sem cliente (sk_cliente = -1)": """
-            SELECT count(*) FROM dw.fato_vendas f
-            JOIN staging.stg_vendas s ON s.item_pedido_id = f.item_pedido_id
-            WHERE f.sk_cliente = -1""",
-        "itens da carga sem data do pedido": """
-            SELECT count(*) FROM dw.fato_vendas f
-            JOIN staging.stg_vendas s ON s.item_pedido_id = f.item_pedido_id
-            WHERE f.sk_data_pedido = -1""",
-        "produtos com mais de uma versão atual (SCD2)": """
-            SELECT count(*) FROM (SELECT produto_id FROM dw.dim_produto
-                                  WHERE registro_atual GROUP BY produto_id
-                                  HAVING count(*) > 1) x""",
-        "itens com valor líquido negativo": """
-            SELECT count(*) FROM dw.fato_vendas WHERE valor_liquido < 0""",
-    }
+def validar_checkpoints(resultados: list[dict]) -> None:
+    """Confere se os novos checkpoints são coerentes antes de avançá-los."""
     falhas = []
-    for descricao, sql in regras.items():
-        qtd = dw.get_first(sql)[0]
-        log.info("Regra '%s': %s ocorrência(s)", descricao, qtd)
-        if qtd:
-            falhas.append(f"{descricao}: {qtd}")
+    for r in resultados:
+        anterior, novo = r["watermark_anterior"], r["watermark_novo"]
+        if r["linhas"] and not novo:
+            falhas.append(f"{r['entidade']}: linhas extraídas sem data de modificação")
+        if novo and anterior and novo <= anterior:
+            falhas.append(f"{r['entidade']}: checkpoint não avança ({anterior} -> {novo})")
+        log.info("Checkpoint %s: %s -> %s (%s linha(s))", r["entidade"], anterior,
+                 novo or "(sem alteração)", r["linhas"])
     if falhas:
-        raise ValueError("Falha na validação de qualidade -> " + "; ".join(falhas))
+        raise ValueError("Falha na validação de checkpoints -> " + "; ".join(falhas))
 
 
 @task
@@ -144,9 +174,35 @@ def atualizar_watermarks(resultados: list[dict]) -> None:
                 (run_id, r["entidade"], r["linhas"], r["watermark_anterior"],
                  r["watermark_novo"] or r["watermark_anterior"]),
             )
-            log.info("%s: %s linha(s) | watermark %s -> %s", r["entidade"], r["linhas"],
-                     r["watermark_anterior"], r["watermark_novo"] or "(sem alteração)")
         conn.commit()
+
+
+@task
+def gerar_evidencias() -> dict:
+    """Resume a execução: linhas extraídas por entidade e totais atuais do DW."""
+    run_id = get_current_context()["run_id"]
+    dw = PostgresHook(postgres_conn_id=DW_CONN_ID)
+
+    extraidas = dict(dw.get_records(
+        "SELECT entidade, linhas_extraidas FROM etl_control.log_execucao WHERE run_id = %s",
+        parameters=(run_id,),
+    ))
+    totais = dict(dw.get_records("""
+        SELECT 'fato_vendas', count(*) FROM dw.fato_vendas
+        UNION ALL SELECT 'dim_cliente', count(*) FROM dw.dim_cliente
+        UNION ALL SELECT 'dim_produto', count(*) FROM dw.dim_produto
+        UNION ALL SELECT 'dim_territorio', count(*) FROM dw.dim_territorio
+        UNION ALL SELECT 'dim_vendedor', count(*) FROM dw.dim_vendedor
+        UNION ALL SELECT 'dim_promocao', count(*) FROM dw.dim_promocao
+        UNION ALL SELECT 'dim_tempo', count(*) FROM dw.dim_tempo
+    """))
+
+    log.info("===== EVIDÊNCIAS DA EXECUÇÃO %s =====", run_id)
+    for entidade, linhas in extraidas.items():
+        log.info("Extraídas  | %-10s | %s linha(s)", entidade, linhas)
+    for tabela, qtd in totais.items():
+        log.info("Total DW   | %-14s | %s linha(s)", tabela, qtd)
+    return {"run_id": run_id, "linhas_extraidas": extraidas, "totais_dw": totais}
 
 
 @dag(
@@ -162,38 +218,46 @@ def atualizar_watermarks(resultados: list[dict]) -> None:
     doc_md=__doc__,
 )
 def aw_dw_etl_incremental():
-    inicio = EmptyOperator(task_id="inicio")
-    fim = EmptyOperator(task_id="fim")
-
-    preparar = SQLExecuteQueryOperator(
-        task_id="preparar_dim_tempo", conn_id=DW_CONN_ID, sql="load/dim_tempo.sql"
-    )
+    with TaskGroup(group_id="preparacao") as tg_preparacao:
+        SQLCheckOperator(task_id="verificar_origem", conn_id=OLTP_CONN_ID, sql=SQL_VERIFICAR_ORIGEM)
+        SQLCheckOperator(task_id="verificar_dw", conn_id=DW_CONN_ID, sql=SQL_VERIFICAR_DW)
+        SQLCheckOperator(task_id="verificar_etl", conn_id=DW_CONN_ID, sql=SQL_VERIFICAR_ETL)
 
     with TaskGroup(group_id="extracao") as tg_extracao:
         extracoes = {e: extrair.override(task_id=f"extrair_{e}")(e) for e in ENTIDADES}
 
-    with TaskGroup(group_id="carga_dimensoes"):
+    with TaskGroup(group_id="dimensoes") as tg_dimensoes:
         cargas_dim = {
             d: SQLExecuteQueryOperator(
                 task_id=f"carregar_dim_{d}", conn_id=DW_CONN_ID, sql=f"load/dim_{d}.sql"
             )
             for d in DIMENSOES
         }
+        carga_dim_data = SQLExecuteQueryOperator(
+            task_id="carregar_dim_data", conn_id=DW_CONN_ID, sql="load/dim_tempo.sql"
+        )
 
-    carga_fato = SQLExecuteQueryOperator(
-        task_id="carregar_fato_vendas", conn_id=DW_CONN_ID, sql="load/fato_vendas.sql"
-    )
+    with TaskGroup(group_id="fato") as tg_fato:
+        carga_fato = SQLExecuteQueryOperator(
+            task_id="carregar_fato_vendas", conn_id=DW_CONN_ID, sql="load/fato_vendas.sql"
+        )
 
-    validacao = validar_qualidade()
-    watermarks = atualizar_watermarks([extracoes[e] for e in ENTIDADES])
+    resultados = [extracoes[e] for e in ENTIDADES]
+    with TaskGroup(group_id="qualidade") as tg_qualidade:
+        SQLCheckOperator(task_id="validar_datas", conn_id=DW_CONN_ID, sql=SQL_VALIDAR_DATAS)
+        SQLCheckOperator(task_id="validar_cabecalhos", conn_id=DW_CONN_ID, sql=SQL_VALIDAR_CABECALHOS)
+        validar_checkpoints.override(task_id="validar_checkpoints")(resultados)
+
+    watermarks = atualizar_watermarks(resultados)
+    evidencias = gerar_evidencias()
 
     # Dependências
-    inicio >> preparar >> tg_extracao
+    tg_preparacao >> tg_extracao
+    tg_preparacao >> carga_dim_data
     for d in DIMENSOES:
         extracoes[d] >> cargas_dim[d]
-    for upstream in [*cargas_dim.values(), extracoes["vendas"]]:
-        upstream >> carga_fato
-    carga_fato >> validacao >> watermarks >> fim
+    [tg_dimensoes, extracoes["vendas"]] >> carga_fato
+    tg_fato >> tg_qualidade >> watermarks >> evidencias
 
 
 aw_dw_etl_incremental()

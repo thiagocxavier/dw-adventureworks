@@ -6,17 +6,17 @@ services:
     image: postgres:16
     container_name: aw_postgres
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
       - ./sql/ddl:/ddl:ro
     healthcheck:
       # -h 127.0.0.1 força TCP: só fica saudável depois que os scripts de init terminam
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d dw_adventureworks"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d dw_adventureworks"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -26,21 +26,22 @@ services:
     container_name: aw_airflow
     command: standalone
     restart: unless-stopped
+    user: "${AIRFLOW_UID:-50000}:0"
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://postgres:postgres@postgres:5432/airflow
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/airflow
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "True"
       AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
       AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Sao_Paulo
       # Conexões usadas pelas DAGs (origem OLTP e destino DW)
-      AIRFLOW_CONN_AW_OLTP: postgresql://postgres:postgres@postgres:5432/adventureworks
-      AIRFLOW_CONN_AW_DW: postgresql://postgres:postgres@postgres:5432/dw_adventureworks
+      AIRFLOW_CONN_AW_OLTP: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/adventureworks
+      AIRFLOW_CONN_AW_DW: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/dw_adventureworks
     ports:
-      - "8080:8080"
+      - "${AIRFLOW_PORT:-8080}:8080"
     volumes:
       - ./dags:/opt/airflow/dags
       - ./sql:/opt/airflow/sql:ro
