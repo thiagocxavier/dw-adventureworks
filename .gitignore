@@ -1,0 +1,5 @@
+.aw_source/
+__pycache__/
+*.pyc
+logs/
+.env

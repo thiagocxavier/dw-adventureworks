@@ -1,0 +1,111 @@
+@startuml diagrama_estrela
+' Modelo multidimensional (Star Schema) - DW AdventureWorks
+' Renderizar em https://www.plantuml.com/plantuml ou na extensão PlantUML do VS Code
+hide circle
+skinparam linetype ortho
+skinparam shadowing false
+skinparam class {
+  BackgroundColor<<fato>> #FFE8B3
+  BackgroundColor<<dim>>  #DDEBFF
+  BorderColor #555555
+}
+
+entity "dw.fato_vendas" as F <<fato>> {
+  * sk_venda : bigint <<PK>>
+  --
+  * sk_data_pedido : int <<FK>>
+  * sk_data_vencimento : int <<FK>>
+  * sk_data_envio : int <<FK>>
+  * sk_cliente : int <<FK>>
+  * sk_produto : int <<FK>>
+  * sk_territorio : int <<FK>>
+  * sk_vendedor : int <<FK>>
+  * sk_promocao : int <<FK>>
+  --
+  item_pedido_id : int <<NK>>
+  pedido_id : int <<DD>>
+  numero_pedido : varchar <<DD>>
+  canal_venda : varchar <<DD>>
+  status_pedido : varchar <<DD>>
+  --
+  quantidade : int
+  preco_unitario : numeric
+  percentual_desconto : numeric
+  valor_bruto : numeric
+  valor_desconto : numeric
+  valor_liquido : numeric
+  custo_unitario : numeric
+  custo_total : numeric
+  margem_bruta : numeric
+  valor_frete_rateado : numeric
+  valor_imposto_rateado : numeric
+  dias_para_envio : int
+}
+
+entity "dw.dim_tempo" as T <<dim>> {
+  * sk_tempo : int <<PK>> (AAAAMMDD)
+  --
+  data, dia, dia_semana, nome_dia_semana
+  semana_ano, mes, nome_mes, ano_mes
+  trimestre, semestre, ano, fim_de_semana
+}
+
+entity "dw.dim_cliente" as C <<dim>> {
+  * sk_cliente : int <<PK>>
+  --
+  cliente_id <<NK>>
+  tipo_cliente, nome_cliente
+  cidade, estado, pais
+  (SCD tipo 1)
+}
+
+entity "dw.dim_produto" as P <<dim>> {
+  * sk_produto : int <<PK>>
+  --
+  produto_id <<NK>>
+  nome_produto, numero_produto, cor, tamanho
+  linha_produto, classe, estilo, modelo
+  subcategoria, categoria
+  custo_padrao, preco_lista
+  data_inicio_vigencia, data_fim_vigencia
+  versao, registro_atual
+  (SCD tipo 2)
+}
+
+entity "dw.dim_territorio" as R <<dim>> {
+  * sk_territorio : int <<PK>>
+  --
+  territorio_id <<NK>>
+  nome_territorio, codigo_pais, pais, grupo
+}
+
+entity "dw.dim_vendedor" as V <<dim>> {
+  * sk_vendedor : int <<PK>>
+  --
+  vendedor_id <<NK>>
+  nome_vendedor, cargo, data_contratacao, genero
+  cota_vendas, percentual_comissao, territorio_vendedor
+}
+
+entity "dw.dim_promocao" as S <<dim>> {
+  * sk_promocao : int <<PK>>
+  --
+  promocao_id <<NK>>
+  descricao, tipo_promocao, categoria_promocao
+  percentual_desconto, data_inicio, data_fim
+  qtd_minima, qtd_maxima
+}
+
+T ||--o{ F : "pedido / vencimento / envio"
+C ||--o{ F
+P ||--o{ F
+R ||--o{ F
+V ||--o{ F
+S ||--o{ F
+
+legend right
+  PK = chave primária (substituta) | FK = chave estrangeira
+  NK = chave natural do OLTP | DD = dimensão degenerada
+  Granularidade: 1 linha por item de pedido de venda
+endlegend
+@enduml
