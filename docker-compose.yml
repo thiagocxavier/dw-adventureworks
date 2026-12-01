@@ -1,4 +1,5 @@
 # Ambiente do projeto: PostgreSQL (OLTP AdventureWorks + Data Warehouse) e Apache Airflow 3
+# Senhas e portas vêm do arquivo .env (modelo em .env.example)
 name: aw-dw
 
 services:
@@ -7,9 +8,9 @@ services:
     container_name: aw_postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Preencha POSTGRES_PASSWORD no .env}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
@@ -24,7 +25,13 @@ services:
   airflow:
     image: apache/airflow:3.1.0
     container_name: aw_airflow
-    command: standalone
+    # Grava o usuário/senha do .env no arquivo de senhas do Airflow e inicia o standalone
+    command:
+      - bash
+      - -c
+      - |
+        printf '{"%s": "%s"}' "$$AIRFLOW_ADMIN_USER" "$$AIRFLOW_ADMIN_PASSWORD" > /opt/airflow/senhas_airflow.json
+        exec airflow standalone
     restart: unless-stopped
     user: "${AIRFLOW_UID:-50000}:0"
     depends_on:
@@ -32,16 +39,21 @@ services:
         condition: service_healthy
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/airflow
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Preencha POSTGRES_PASSWORD no .env}@postgres:5432/airflow
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "True"
-      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
       AIRFLOW__CORE__DEFAULT_TIMEZONE: America/Sao_Paulo
+      # Login da interface web: usuário e senha definidos no .env
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Preencha AIRFLOW_ADMIN_PASSWORD no .env}
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "False"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: ${AIRFLOW_ADMIN_USER:-admin}:admin
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/senhas_airflow.json
       # Conexões usadas pelas DAGs (origem OLTP e destino DW)
-      AIRFLOW_CONN_AW_OLTP: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/adventureworks
-      AIRFLOW_CONN_AW_DW: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/dw_adventureworks
+      AIRFLOW_CONN_AW_OLTP: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Preencha POSTGRES_PASSWORD no .env}@postgres:5432/adventureworks
+      AIRFLOW_CONN_AW_DW: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Preencha POSTGRES_PASSWORD no .env}@postgres:5432/dw_adventureworks
     ports:
-      - "${AIRFLOW_PORT:-8080}:8080"
+      - "127.0.0.1:${AIRFLOW_PORT:-8080}:8080"
     volumes:
       - ./dags:/opt/airflow/dags
       - ./sql:/opt/airflow/sql:ro
