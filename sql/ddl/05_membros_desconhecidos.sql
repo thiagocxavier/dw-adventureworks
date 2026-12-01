@@ -25,6 +25,10 @@ INSERT INTO dw.dim_vendedor (sk_vendedor, vendedor_id, nome_vendedor, cargo, ter
 VALUES (-1, -1, 'Sem vendedor (venda online)', 'Não informado', 'Não informado')
 ON CONFLICT (sk_vendedor) DO NOTHING;
 
+INSERT INTO dw.dim_canal (sk_canal, nome_canal, descricao)
+VALUES (-1, 'Não informado', 'Canal não informado')
+ON CONFLICT (sk_canal) DO NOTHING;
+
 INSERT INTO dw.dim_promocao (sk_promocao, promocao_id, descricao, tipo_promocao, categoria_promocao, percentual_desconto)
 VALUES (-1, -1, 'Não informado', 'Não informado', 'Não informado', 0)
 ON CONFLICT (sk_promocao) DO NOTHING;

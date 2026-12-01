@@ -68,6 +68,13 @@ CREATE TABLE IF NOT EXISTS staging.stg_promocao (
     dt_modificacao_origem  timestamp
 );
 
+-- Todas as chaves de itens existentes hoje na origem (sem filtro de watermark).
+-- Usada para detectar itens excluídos no OLTP e removê-los da fato.
+CREATE TABLE IF NOT EXISTS staging.stg_chaves_vendas (
+    item_pedido_id         integer PRIMARY KEY,
+    pedido_id              integer NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS staging.stg_vendas (
     pedido_id              integer,
     item_pedido_id         integer,

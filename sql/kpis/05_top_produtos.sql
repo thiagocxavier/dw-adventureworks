@@ -8,7 +8,7 @@ WITH por_produto AS (
            max(p.categoria)    FILTER (WHERE p.registro_atual) AS categoria,
            sum(f.quantidade)                                   AS qtd_vendida,
            sum(f.valor_liquido)                                AS receita
-    FROM dw.fato_vendas f
+    FROM dw.vw_vendas f
     JOIN dw.dim_produto p ON p.sk_produto = f.sk_produto
     GROUP BY p.produto_id
 )

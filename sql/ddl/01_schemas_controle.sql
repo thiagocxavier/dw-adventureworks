@@ -26,3 +26,11 @@ CREATE TABLE IF NOT EXISTS etl_control.log_execucao (
     watermark_novo      timestamp,
     executado_em        timestamp    NOT NULL DEFAULT now()
 );
+
+-- Auditoria (colunas adicionadas depois; IF NOT EXISTS mantém o script idempotente)
+--   modo             : 'completa' (primeira carga) ou 'incremental'
+--   linhas_gravadas  : linhas inseridas ou atualizadas na tabela de destino nesta execução
+--   linhas_excluidas : itens removidos da fato por terem sido apagados na origem
+ALTER TABLE etl_control.log_execucao ADD COLUMN IF NOT EXISTS modo             varchar(12);
+ALTER TABLE etl_control.log_execucao ADD COLUMN IF NOT EXISTS linhas_gravadas  integer;
+ALTER TABLE etl_control.log_execucao ADD COLUMN IF NOT EXISTS linhas_excluidas integer NOT NULL DEFAULT 0;

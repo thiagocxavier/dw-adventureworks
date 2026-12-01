@@ -6,6 +6,6 @@ SELECT t.ano,
        count(DISTINCT f.pedido_id)                                        AS qtd_pedidos,
        round(sum(f.valor_liquido), 2)                                     AS receita_liquida,
        round(sum(f.valor_liquido) / NULLIF(count(DISTINCT f.pedido_id), 0), 2) AS ticket_medio
-FROM dw.fato_vendas f
+FROM dw.vw_vendas f
 JOIN dw.dim_tempo t ON t.sk_tempo = f.sk_data_pedido
 GROUP BY t.ano, f.canal_venda;

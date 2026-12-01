@@ -12,8 +12,8 @@ Convenções: **PK** = chave primária, **FK** = chave estrangeira, **NK** = cha
 | item_pedido_id | integer | NK do item, usada no upsert | salesorderdetail.salesorderdetailid |
 | pedido_id | integer | DD: número interno do pedido | salesorderdetail.salesorderid |
 | numero_pedido | varchar(25) | DD: código do pedido | 'SO' + salesorderid |
-| canal_venda | varchar(10) | DD: Online / Revenda | salesorderheader.onlineorderflag |
 | status_pedido | varchar(20) | DD: status descritivo | salesorderheader.status (1..6) |
+| sk_canal | smallint | FK → dim_canal | salesorderheader.onlineorderflag |
 | sk_data_pedido | integer | FK → dim_tempo | orderdate |
 | sk_data_vencimento | integer | FK → dim_tempo | duedate |
 | sk_data_envio | integer | FK → dim_tempo (-1 se não enviado) | shipdate |
@@ -34,6 +34,12 @@ Convenções: **PK** = chave primária, **FK** = chave estrangeira, **NK** = cha
 | valor_frete_rateado | numeric(19,4) | Frete do pedido rateado pela participação do item no subtotal | freight × valor_liquido / subtotal |
 | valor_imposto_rateado | numeric(19,4) | Imposto do pedido rateado | taxamt × valor_liquido / subtotal |
 | dias_para_envio | integer | Dias entre pedido e envio | shipdate − orderdate |
+
+Regras `CHECK` da fato: `quantidade > 0`, `preco_unitario >= 0`, `percentual_desconto` entre 0 e 1, `valor_liquido >= 0` e `valor_liquido = valor_bruto − valor_desconto` (tolerância de 0,0001).
+
+## dw.vw_vendas (view)
+
+Base de todos os indicadores: `fato_vendas` + `canal_venda` (nome vindo de `dim_canal`), **sem pedidos com status Cancelado ou Rejeitado**.
 
 ## dw.dim_tempo
 
@@ -111,9 +117,21 @@ Convenções: **PK** = chave primária, **FK** = chave estrangeira, **NK** = cha
 | data_inicio / data_fim | date | Vigência da oferta | startdate / enddate |
 | qtd_minima / qtd_maxima | integer | Faixa de quantidade | minqty / maxqty |
 
+## dw.dim_canal (estática)
+
+| Coluna | Tipo | Descrição | Origem |
+|---|---|---|---|
+| sk_canal | smallint | PK: 1 = Online, 2 = Revenda, −1 = Não informado | fixa |
+| nome_canal | varchar(20) | Nome do canal | salesorderheader.onlineorderflag (true = Online) |
+| descricao | varchar(100) | Descrição do canal | fixa |
+
+## Schema `staging`
+
+Uma tabela `stg_<entidade>` por entidade, com o delta da última execução, e `stg_chaves_vendas` com **todas** as chaves de itens existentes na origem (`item_pedido_id`, `pedido_id`), usada para detectar exclusões.
+
 ## Schema `etl_control`
 
 | Tabela | Finalidade |
 |---|---|
 | watermark | Maior `modifieddate` já processado por entidade (cliente, produto, territorio, vendedor, promocao, vendas) |
-| log_execucao | Uma linha por entidade por execução: run_id, linhas extraídas, watermark anterior e novo |
+| log_execucao | Auditoria: uma linha por entidade por execução, com run_id, modo (`completa` / `incremental`), linhas extraídas, linhas gravadas no destino, linhas excluídas da fato e watermarks anterior e novo |

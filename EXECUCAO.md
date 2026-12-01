@@ -92,6 +92,21 @@ docker exec aw_postgres psql -U postgres -d dw_adventureworks -c "SELECT run_id,
 
 4. Rode a DAG mais uma vez sem simular nada: ela extrai 0 linhas, o que mostra que não duplica dados.
 
+### Demonstrar a remoção de itens excluídos na origem
+
+1. Apague o pedido mais recente da origem:
+
+```powershell
+Get-Content sql\simulacao\simular_exclusao_oltp.sql | docker exec -i aw_postgres psql -U postgres -d adventureworks
+```
+
+2. Rode a **`aw_dw_etl_incremental`** de novo. A tarefa **`fato.remover_excluidos`** apaga da fato os itens desse pedido.
+3. Veja a auditoria, com o modo e as linhas extraídas, gravadas e excluídas:
+
+```powershell
+docker exec aw_postgres psql -U postgres -d dw_adventureworks -c "SELECT run_id, entidade, modo, linhas_extraidas, linhas_gravadas, linhas_excluidas FROM etl_control.log_execucao ORDER BY id DESC LIMIT 12;"
+```
+
 ## 8. Conferir se origem e DW batem
 
 ```powershell

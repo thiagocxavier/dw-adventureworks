@@ -3,9 +3,9 @@
 -- 2) Calcula as métricas derivadas
 -- 3) Insere itens novos e atualiza itens alterados
 INSERT INTO dw.fato_vendas AS f (
-    item_pedido_id, pedido_id, numero_pedido, canal_venda, status_pedido,
+    item_pedido_id, pedido_id, numero_pedido, status_pedido,
     sk_data_pedido, sk_data_vencimento, sk_data_envio,
-    sk_cliente, sk_produto, sk_territorio, sk_vendedor, sk_promocao,
+    sk_cliente, sk_produto, sk_territorio, sk_vendedor, sk_promocao, sk_canal,
     quantidade, preco_unitario, percentual_desconto,
     valor_bruto, valor_desconto, valor_liquido,
     custo_unitario, custo_total, margem_bruta,
@@ -16,7 +16,6 @@ SELECT
     s.item_pedido_id,
     s.pedido_id,
     'SO' || s.pedido_id,
-    CASE WHEN s.canal_online THEN 'Online' ELSE 'Revenda' END,
     CASE s.status
         WHEN 1 THEN 'Em processamento'
         WHEN 2 THEN 'Aprovado'
@@ -34,6 +33,7 @@ SELECT
     COALESCE(t.sk_territorio, -1),
     COALESCE(v.sk_vendedor, -1),
     COALESCE(pr.sk_promocao, -1),
+    COALESCE(ca.sk_canal, -1),
     s.quantidade,
     s.preco_unitario,
     s.percentual_desconto,
@@ -63,14 +63,15 @@ LEFT JOIN dw.dim_cliente    c  ON c.cliente_id    = s.cliente_id
 LEFT JOIN dw.dim_territorio t  ON t.territorio_id = s.territorio_id
 LEFT JOIN dw.dim_vendedor   v  ON v.vendedor_id   = s.vendedor_id
 LEFT JOIN dw.dim_promocao   pr ON pr.promocao_id  = s.promocao_id
+LEFT JOIN dw.dim_canal      ca ON ca.nome_canal   = CASE WHEN s.canal_online THEN 'Online' ELSE 'Revenda' END
 -- SCD2: versão do produto vigente na data do pedido
 LEFT JOIN dw.dim_produto    p  ON p.produto_id = s.produto_id
                               AND s.data_pedido BETWEEN p.data_inicio_vigencia AND p.data_fim_vigencia
 ON CONFLICT (item_pedido_id) DO UPDATE SET
     pedido_id             = EXCLUDED.pedido_id,
     numero_pedido         = EXCLUDED.numero_pedido,
-    canal_venda           = EXCLUDED.canal_venda,
     status_pedido         = EXCLUDED.status_pedido,
+    sk_canal              = EXCLUDED.sk_canal,
     sk_data_pedido        = EXCLUDED.sk_data_pedido,
     sk_data_vencimento    = EXCLUDED.sk_data_vencimento,
     sk_data_envio         = EXCLUDED.sk_data_envio,

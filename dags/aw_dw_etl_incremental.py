@@ -5,17 +5,19 @@ Pipeline ETL **incremental** que popula o Data Warehouse (Star Schema) a partir 
 OLTP AdventureWorks.
 
 Estratégia incremental: *high-water mark* (checkpoint) por entidade, baseada na
-coluna `modifieddate` do OLTP e armazenada em `etl_control.watermark`.
+coluna `modifieddate` do OLTP e armazenada em `etl_control.watermark`. Como essa
+coluna não registra exclusões, as chaves de todos os itens da origem também são
+lidas a cada execução para remover da fato o que foi apagado no OLTP.
 
 Grupos de tarefas:
 1. `preparacao` - verifica a origem (OLTP), a estrutura do DW e os checkpoints do ETL;
 2. `extracao` - extrai do OLTP somente linhas com `modifieddate > watermark`
-   e grava o delta nas tabelas `staging.stg_*` (COPY);
-3. `dimensoes` - upsert nas dimensões (SCD1; `dim_produto` em SCD2) e dimensão data;
-4. `fato` - lookup das chaves substitutas e upsert na fato;
+   e grava o delta nas tabelas `staging.stg_*` (COPY), além das chaves dos itens;
+3. `dimensoes` - upsert nas dimensões (SCD1; `dim_produto` em SCD2), dimensão data e canal;
+4. `fato` - lookup das chaves substitutas, upsert na fato e remoção dos itens excluídos;
 5. `qualidade` - valida datas, cabeçalhos/itens dos pedidos e checkpoints;
-6. `atualizar_watermarks` - avança os checkpoints e grava o log (só após a validação);
-7. `gerar_evidencias` - resume a execução (linhas por entidade e totais do DW).
+6. `atualizar_watermarks` - avança os checkpoints e grava a auditoria (só após a validação);
+7. `gerar_evidencias` - resume a execução (modo, linhas extraídas/gravadas/excluídas e totais do DW).
 """
 from __future__ import annotations
 
@@ -38,6 +40,21 @@ DW_CONN_ID = "aw_dw"
 DIMENSOES = ["vendedor", "cliente", "produto", "territorio", "promocao"]
 ENTIDADES = ["vendedor", "cliente", "vendas", "produto", "territorio", "promocao"]
 
+# Tabela de destino de cada entidade (usada na auditoria de linhas gravadas)
+DESTINO = {
+    "vendedor": "dw.dim_vendedor",
+    "cliente": "dw.dim_cliente",
+    "vendas": "dw.fato_vendas",
+    "produto": "dw.dim_produto",
+    "territorio": "dw.dim_territorio",
+    "promocao": "dw.dim_promocao",
+}
+WATERMARK_INICIAL = "1900-01-01"
+
+# Proteção contra exclusão em massa: se a comparação de chaves indicar que mais
+# do que isto da fato sumiu da origem, a DAG para em vez de apagar.
+LIMITE_EXCLUSAO_PCT = 5
+
 # --- Verificações da preparação (SQLCheckOperator falha se alguma coluna vier falsa) ---
 SQL_VERIFICAR_ORIGEM = """
 SELECT (SELECT count(*) FROM sales.salesorderheader) > 0 AS existem_pedidos,
@@ -47,8 +64,9 @@ SELECT (SELECT count(*) FROM sales.salesorderheader) > 0 AS existem_pedidos,
 """
 
 SQL_VERIFICAR_DW = """
-SELECT count(*) FILTER (WHERE table_schema = 'dw')      = 7 AS tabelas_dw_ok,
-       count(*) FILTER (WHERE table_schema = 'staging') = 6 AS tabelas_staging_ok
+SELECT count(*) FILTER (WHERE table_schema = 'dw')      = 8 AS tabelas_dw_ok,
+       count(*) FILTER (WHERE table_schema = 'staging') = 7 AS tabelas_staging_ok,
+       (SELECT count(*) FROM dw.dim_canal WHERE sk_canal IN (1, 2)) = 2 AS canais_cadastrados
 FROM information_schema.tables
 WHERE table_type = 'BASE TABLE'
   AND table_schema IN ('dw', 'staging')
@@ -83,8 +101,16 @@ SELECT
                         WHERE f.pedido_id = p.pedido_id)) = 0    AS todos_pedidos_com_itens,
   (SELECT count(*) FROM dw.fato_vendas f
      JOIN staging.stg_vendas s ON s.item_pedido_id = f.item_pedido_id
-    WHERE f.sk_produto = -1 OR f.sk_cliente = -1) = 0            AS itens_com_produto_e_cliente,
-  (SELECT count(*) FROM dw.fato_vendas WHERE valor_liquido < 0) = 0 AS sem_valor_negativo,
+    WHERE f.sk_produto = -1 OR f.sk_cliente = -1 OR f.sk_canal = -1) = 0 AS itens_com_dimensoes_validas,
+  (SELECT count(*) FROM (
+       SELECT pedido_id FROM dw.fato_vendas
+       GROUP BY pedido_id
+       HAVING count(DISTINCT (sk_data_pedido, sk_data_vencimento, sk_data_envio, sk_cliente,
+                              sk_territorio, sk_vendedor, sk_canal, status_pedido)) > 1) x) = 0
+                                                                 AS itens_do_pedido_com_mesmo_cabecalho,
+  (SELECT count(*) FROM dw.fato_vendas f
+     WHERE NOT EXISTS (SELECT 1 FROM staging.stg_chaves_vendas k
+                        WHERE k.item_pedido_id = f.item_pedido_id)) = 0 AS fato_sem_itens_excluidos,
   (SELECT count(*) FROM (SELECT produto_id FROM dw.dim_produto
                           WHERE registro_atual GROUP BY produto_id
                          HAVING count(*) > 1) x) = 0             AS scd2_uma_versao_atual
@@ -137,6 +163,64 @@ def extrair(entidade: str) -> dict:
 
 
 @task
+def extrair_chaves_vendas() -> int:
+    """Copia todas as chaves de itens da origem para a staging (base da detecção de exclusões)."""
+    oltp = PostgresHook(postgres_conn_id=OLTP_CONN_ID)
+    dw = PostgresHook(postgres_conn_id=DW_CONN_ID)
+    consulta = (SQL_DIR / "extract" / "chaves_vendas.sql").read_text(encoding="utf-8").strip().rstrip(";")
+
+    buffer = io.StringIO()
+    with closing(oltp.get_conn()) as conn_src, conn_src.cursor() as cur:
+        cur.copy_expert(f"COPY (\n{consulta}\n) TO STDOUT WITH (FORMAT csv)", buffer)
+    buffer.seek(0)
+
+    with closing(dw.get_conn()) as conn_dw:
+        with conn_dw.cursor() as cur:
+            cur.execute("TRUNCATE TABLE staging.stg_chaves_vendas")
+            cur.copy_expert(
+                "COPY staging.stg_chaves_vendas (item_pedido_id, pedido_id) FROM STDIN WITH (FORMAT csv)",
+                buffer,
+            )
+            cur.execute("SELECT count(*) FROM staging.stg_chaves_vendas")
+            linhas = cur.fetchone()[0]
+        conn_dw.commit()
+    log.info("Chaves de itens na origem: %s", linhas)
+    return linhas
+
+
+@task
+def remover_excluidos() -> int:
+    """Remove da fato os itens que não existem mais na origem (com trava de segurança)."""
+    dw = PostgresHook(postgres_conn_id=DW_CONN_ID)
+    with closing(dw.get_conn()) as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM staging.stg_chaves_vendas")
+        chaves = cur.fetchone()[0]
+        if chaves == 0:
+            raise ValueError("Nenhuma chave da origem na staging: exclusão cancelada por segurança.")
+
+        cur.execute("""
+            SELECT count(*), (SELECT count(*) FROM dw.fato_vendas)
+            FROM dw.fato_vendas f
+            WHERE NOT EXISTS (SELECT 1 FROM staging.stg_chaves_vendas k
+                               WHERE k.item_pedido_id = f.item_pedido_id)""")
+        a_excluir, total = cur.fetchone()
+        if total and 100.0 * a_excluir / total > LIMITE_EXCLUSAO_PCT:
+            raise ValueError(
+                f"{a_excluir} de {total} itens sumiram da origem (mais de {LIMITE_EXCLUSAO_PCT}%): "
+                "exclusão cancelada por segurança. Confira a origem antes de rodar de novo."
+            )
+
+        cur.execute("""
+            DELETE FROM dw.fato_vendas f
+            WHERE NOT EXISTS (SELECT 1 FROM staging.stg_chaves_vendas k
+                               WHERE k.item_pedido_id = f.item_pedido_id)""")
+        excluidas = cur.rowcount
+        conn.commit()
+    log.info("Itens removidos da fato por exclusão na origem: %s", excluidas)
+    return excluidas
+
+
+@task
 def validar_checkpoints(resultados: list[dict]) -> None:
     """Confere se os novos checkpoints são coerentes antes de avançá-los."""
     falhas = []
@@ -153,40 +237,59 @@ def validar_checkpoints(resultados: list[dict]) -> None:
 
 
 @task
-def atualizar_watermarks(resultados: list[dict]) -> None:
-    """Avança o watermark de cada entidade e registra o log da execução."""
-    run_id = get_current_context()["run_id"]
+def atualizar_watermarks(resultados: list[dict], linhas_excluidas: int) -> None:
+    """Avança o watermark de cada entidade e registra a auditoria da execução."""
+    contexto = get_current_context()
+    run_id = contexto["run_id"]
+    # Início da execução em UTC sem fuso (mesmo padrão do now() do banco, que roda em UTC)
+    inicio = pendulum.instance(contexto["dag_run"].start_date).in_timezone("UTC").naive()
+
     dw = PostgresHook(postgres_conn_id=DW_CONN_ID)
     with closing(dw.get_conn()) as conn, conn.cursor() as cur:
         for r in resultados:
+            entidade = r["entidade"]
+            modo = "completa" if (r["watermark_anterior"] or "").startswith(WATERMARK_INICIAL) else "incremental"
+            cur.execute(
+                f"""SELECT count(*) FROM {DESTINO[entidade]}
+                    WHERE dt_carga >= %s OR dt_atualizacao >= %s""",
+                (inicio, inicio),
+            )
+            gravadas = cur.fetchone()[0]
+            excluidas = linhas_excluidas if entidade == "vendas" else 0
+
             if r["watermark_novo"]:
                 cur.execute(
                     """UPDATE etl_control.watermark
                        SET ultimo_valor = GREATEST(ultimo_valor, %s::timestamp),
                            atualizado_em = now()
                        WHERE entidade = %s""",
-                    (r["watermark_novo"], r["entidade"]),
+                    (r["watermark_novo"], entidade),
                 )
             cur.execute(
                 """INSERT INTO etl_control.log_execucao
-                   (run_id, entidade, linhas_extraidas, watermark_anterior, watermark_novo)
-                   VALUES (%s, %s, %s, %s, %s)""",
-                (run_id, r["entidade"], r["linhas"], r["watermark_anterior"],
-                 r["watermark_novo"] or r["watermark_anterior"]),
+                   (run_id, entidade, linhas_extraidas, watermark_anterior, watermark_novo,
+                    modo, linhas_gravadas, linhas_excluidas)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (run_id, entidade, r["linhas"], r["watermark_anterior"],
+                 r["watermark_novo"] or r["watermark_anterior"], modo, gravadas, excluidas),
             )
+            log.info("%s (%s): %s extraída(s), %s gravada(s), %s excluída(s) | watermark %s -> %s",
+                     entidade, modo, r["linhas"], gravadas, excluidas,
+                     r["watermark_anterior"], r["watermark_novo"] or "(sem alteração)")
         conn.commit()
 
 
 @task
 def gerar_evidencias() -> dict:
-    """Resume a execução: linhas extraídas por entidade e totais atuais do DW."""
+    """Resume a execução: modo, linhas extraídas/gravadas/excluídas por entidade e totais do DW."""
     run_id = get_current_context()["run_id"]
     dw = PostgresHook(postgres_conn_id=DW_CONN_ID)
 
-    extraidas = dict(dw.get_records(
-        "SELECT entidade, linhas_extraidas FROM etl_control.log_execucao WHERE run_id = %s",
+    carga = dw.get_records(
+        """SELECT entidade, modo, linhas_extraidas, linhas_gravadas, linhas_excluidas
+           FROM etl_control.log_execucao WHERE run_id = %s ORDER BY entidade""",
         parameters=(run_id,),
-    ))
+    )
     totais = dict(dw.get_records("""
         SELECT 'fato_vendas', count(*) FROM dw.fato_vendas
         UNION ALL SELECT 'dim_cliente', count(*) FROM dw.dim_cliente
@@ -194,15 +297,24 @@ def gerar_evidencias() -> dict:
         UNION ALL SELECT 'dim_territorio', count(*) FROM dw.dim_territorio
         UNION ALL SELECT 'dim_vendedor', count(*) FROM dw.dim_vendedor
         UNION ALL SELECT 'dim_promocao', count(*) FROM dw.dim_promocao
+        UNION ALL SELECT 'dim_canal', count(*) FROM dw.dim_canal
         UNION ALL SELECT 'dim_tempo', count(*) FROM dw.dim_tempo
     """))
 
     log.info("===== EVIDÊNCIAS DA EXECUÇÃO %s =====", run_id)
-    for entidade, linhas in extraidas.items():
-        log.info("Extraídas  | %-10s | %s linha(s)", entidade, linhas)
+    for entidade, modo, extraidas, gravadas, excluidas in carga:
+        log.info("Carga      | %-10s | %-11s | extraídas: %s | gravadas: %s | excluídas: %s",
+                 entidade, modo, extraidas, gravadas, excluidas)
     for tabela, qtd in totais.items():
         log.info("Total DW   | %-14s | %s linha(s)", tabela, qtd)
-    return {"run_id": run_id, "linhas_extraidas": extraidas, "totais_dw": totais}
+    return {
+        "run_id": run_id,
+        "carga": [
+            {"entidade": e, "modo": m, "extraidas": x, "gravadas": g, "excluidas": d}
+            for e, m, x, g, d in carga
+        ],
+        "totais_dw": totais,
+    }
 
 
 @dag(
@@ -225,6 +337,7 @@ def aw_dw_etl_incremental():
 
     with TaskGroup(group_id="extracao") as tg_extracao:
         extracoes = {e: extrair.override(task_id=f"extrair_{e}")(e) for e in ENTIDADES}
+        chaves = extrair_chaves_vendas()
 
     with TaskGroup(group_id="dimensoes") as tg_dimensoes:
         cargas_dim = {
@@ -236,11 +349,16 @@ def aw_dw_etl_incremental():
         carga_dim_data = SQLExecuteQueryOperator(
             task_id="carregar_dim_data", conn_id=DW_CONN_ID, sql="load/dim_tempo.sql"
         )
+        carga_dim_canal = SQLExecuteQueryOperator(
+            task_id="carregar_dim_canal", conn_id=DW_CONN_ID, sql="load/dim_canal.sql"
+        )
 
     with TaskGroup(group_id="fato") as tg_fato:
         carga_fato = SQLExecuteQueryOperator(
             task_id="carregar_fato_vendas", conn_id=DW_CONN_ID, sql="load/fato_vendas.sql"
         )
+        excluidas = remover_excluidos()
+        carga_fato >> excluidas
 
     resultados = [extracoes[e] for e in ENTIDADES]
     with TaskGroup(group_id="qualidade") as tg_qualidade:
@@ -248,15 +366,15 @@ def aw_dw_etl_incremental():
         SQLCheckOperator(task_id="validar_cabecalhos", conn_id=DW_CONN_ID, sql=SQL_VALIDAR_CABECALHOS)
         validar_checkpoints.override(task_id="validar_checkpoints")(resultados)
 
-    watermarks = atualizar_watermarks(resultados)
+    watermarks = atualizar_watermarks(resultados, excluidas)
     evidencias = gerar_evidencias()
 
     # Dependências
     tg_preparacao >> tg_extracao
-    tg_preparacao >> carga_dim_data
+    tg_preparacao >> [carga_dim_data, carga_dim_canal]
     for d in DIMENSOES:
         extracoes[d] >> cargas_dim[d]
-    [tg_dimensoes, extracoes["vendas"]] >> carga_fato
+    [tg_dimensoes, extracoes["vendas"], chaves] >> carga_fato
     tg_fato >> tg_qualidade >> watermarks >> evidencias
 
 

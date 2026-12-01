@@ -6,6 +6,6 @@ SELECT pr.tipo_promocao,
        round(sum(f.valor_bruto), 2)                                            AS valor_bruto,
        round(sum(f.valor_desconto), 2)                                         AS valor_desconto,
        round(100.0 * sum(f.valor_desconto) / NULLIF(sum(f.valor_bruto), 0), 2) AS taxa_desconto_pct
-FROM dw.fato_vendas f
+FROM dw.vw_vendas f
 JOIN dw.dim_promocao pr ON pr.sk_promocao = f.sk_promocao
 GROUP BY pr.tipo_promocao;

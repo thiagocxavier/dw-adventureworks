@@ -7,7 +7,7 @@ SELECT t.ano,
        round(sum(f.custo_total), 2)                                            AS custo_total,
        round(sum(f.margem_bruta), 2)                                           AS margem_bruta,
        round(100.0 * sum(f.margem_bruta) / NULLIF(sum(f.valor_liquido), 0), 2) AS margem_bruta_pct
-FROM dw.fato_vendas f
+FROM dw.vw_vendas f
 JOIN dw.dim_tempo   t ON t.sk_tempo   = f.sk_data_pedido
 JOIN dw.dim_produto p ON p.sk_produto = f.sk_produto
 GROUP BY t.ano, p.categoria;

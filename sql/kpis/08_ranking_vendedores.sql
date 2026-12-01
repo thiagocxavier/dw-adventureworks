@@ -7,7 +7,7 @@ SELECT t.ano,
        count(DISTINCT f.pedido_id)                                               AS qtd_pedidos,
        round(sum(f.valor_liquido), 2)                                            AS receita_liquida,
        DENSE_RANK() OVER (PARTITION BY t.ano ORDER BY sum(f.valor_liquido) DESC) AS ranking_ano
-FROM dw.fato_vendas f
+FROM dw.vw_vendas f
 JOIN dw.dim_tempo    t ON t.sk_tempo    = f.sk_data_pedido
 JOIN dw.dim_vendedor v ON v.sk_vendedor = f.sk_vendedor
 WHERE f.sk_vendedor <> -1

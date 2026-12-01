@@ -8,7 +8,7 @@ SELECT t.ano,
        round(sum(f.valor_liquido), 2)   AS receita_liquida,
        count(DISTINCT f.pedido_id)      AS qtd_pedidos,
        sum(f.quantidade)                AS qtd_itens
-FROM dw.fato_vendas f
+FROM dw.vw_vendas f
 JOIN dw.dim_tempo t ON t.sk_tempo = f.sk_data_pedido
 GROUP BY t.ano, t.mes, t.nome_mes, t.ano_mes;
 

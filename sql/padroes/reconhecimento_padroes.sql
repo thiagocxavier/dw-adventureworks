@@ -14,7 +14,7 @@ ORDER BY ano, mes;
 -- P2 - Recorrência de clientes: distribuição de clientes por número de pedidos.
 WITH pedidos_cliente AS (
     SELECT sk_cliente, count(DISTINCT pedido_id) AS qtd_pedidos, sum(valor_liquido) AS receita
-    FROM dw.fato_vendas
+    FROM dw.vw_vendas
     GROUP BY sk_cliente
 )
 SELECT CASE WHEN qtd_pedidos = 1 THEN '1 pedido'
@@ -31,7 +31,7 @@ ORDER BY min(qtd_pedidos);
 -- P3 - Análise de cesta (market basket): pares de subcategorias compradas no mesmo pedido.
 WITH itens AS (
     SELECT DISTINCT f.pedido_id, p.subcategoria
-    FROM dw.fato_vendas f
+    FROM dw.vw_vendas f
     JOIN dw.dim_produto p ON p.sk_produto = f.sk_produto
 ), total AS (SELECT count(DISTINCT pedido_id) AS n FROM itens)
 SELECT a.subcategoria AS subcategoria_a,
@@ -47,7 +47,7 @@ LIMIT 15;
 -- P4 - Curva ABC (Pareto) de produtos: quantos produtos geram 80% da receita.
 WITH receita_produto AS (
     SELECT p.produto_id, sum(f.valor_liquido) AS receita
-    FROM dw.fato_vendas f JOIN dw.dim_produto p ON p.sk_produto = f.sk_produto
+    FROM dw.vw_vendas f JOIN dw.dim_produto p ON p.sk_produto = f.sk_produto
     GROUP BY p.produto_id
 ), acumulado AS (
     SELECT produto_id, receita,

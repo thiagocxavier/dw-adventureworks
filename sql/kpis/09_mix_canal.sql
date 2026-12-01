@@ -9,6 +9,6 @@ SELECT t.ano,
              / sum(sum(f.valor_liquido)) OVER (PARTITION BY t.ano), 2)               AS participacao_receita_pct,
        round(100.0 * count(DISTINCT f.pedido_id)
              / sum(count(DISTINCT f.pedido_id)) OVER (PARTITION BY t.ano), 2)        AS participacao_pedidos_pct
-FROM dw.fato_vendas f
+FROM dw.vw_vendas f
 JOIN dw.dim_tempo t ON t.sk_tempo = f.sk_data_pedido
 GROUP BY t.ano, f.canal_venda;

@@ -21,11 +21,11 @@ entity "dw.fato_vendas" as F <<fato>> {
   * sk_territorio : int <<FK>>
   * sk_vendedor : int <<FK>>
   * sk_promocao : int <<FK>>
+  * sk_canal : smallint <<FK>>
   --
   item_pedido_id : int <<NK>>
   pedido_id : int <<DD>>
   numero_pedido : varchar <<DD>>
-  canal_venda : varchar <<DD>>
   status_pedido : varchar <<DD>>
   --
   quantidade : int
@@ -96,12 +96,20 @@ entity "dw.dim_promocao" as S <<dim>> {
   qtd_minima, qtd_maxima
 }
 
+entity "dw.dim_canal" as K <<dim>> {
+  * sk_canal : smallint <<PK>>
+  --
+  nome_canal (Online / Revenda)
+  descricao
+}
+
 T ||--o{ F : "pedido / vencimento / envio"
 C ||--o{ F
 P ||--o{ F
 R ||--o{ F
 V ||--o{ F
 S ||--o{ F
+K ||--o{ F
 
 legend right
   PK = chave primária (substituta) | FK = chave estrangeira

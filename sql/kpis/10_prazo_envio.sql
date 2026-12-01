@@ -5,7 +5,7 @@ CREATE OR REPLACE VIEW dw.vw_kpi10_prazo_envio AS
 WITH pedidos AS (
     SELECT DISTINCT f.pedido_id, f.canal_venda,
            tp.ano, tp.data AS data_pedido, tv.data AS data_vencimento, te.data AS data_envio
-    FROM dw.fato_vendas f
+    FROM dw.vw_vendas f
     JOIN dw.dim_tempo tp ON tp.sk_tempo = f.sk_data_pedido
     JOIN dw.dim_tempo tv ON tv.sk_tempo = f.sk_data_vencimento
     JOIN dw.dim_tempo te ON te.sk_tempo = f.sk_data_envio

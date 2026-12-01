@@ -6,3 +6,4 @@
 \i /ddl/03_dimensoes.sql
 \i /ddl/04_fato.sql
 \i /ddl/05_membros_desconhecidos.sql
+\i /ddl/06_vendas_validas.sql

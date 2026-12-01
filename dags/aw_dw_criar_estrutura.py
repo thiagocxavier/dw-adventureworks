@@ -3,7 +3,8 @@
 
 DAG de execução manual que cria (ou recria de forma idempotente) a estrutura do
 Data Warehouse: schemas, tabelas de controle, staging, dimensões, fato, membros
-"Não informado", dimensão tempo e as views dos 10 indicadores (KPIs).
+"Não informado", dimensões tempo e canal, a view de vendas válidas e as views
+dos 10 indicadores (KPIs). Também aplica as migrações de bancos já existentes.
 """
 from __future__ import annotations
 
@@ -48,6 +49,8 @@ def aw_dw_criar_estrutura():
         >> sql_task("criar_fato", "ddl/04_fato.sql")
         >> sql_task("inserir_membros_desconhecidos", "ddl/05_membros_desconhecidos.sql")
         >> sql_task("popular_dim_tempo", "load/dim_tempo.sql")
+        >> sql_task("popular_dim_canal", "load/dim_canal.sql")
+        >> sql_task("criar_view_vendas_validas", "ddl/06_vendas_validas.sql")
         >> sql_task("criar_views_kpis", KPIS)
     )
 
