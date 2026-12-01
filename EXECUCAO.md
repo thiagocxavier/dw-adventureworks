@@ -65,7 +65,7 @@ Leva de 5 a 10 minutos. No final aparece `Esperado: 121317 itens de pedido`. Se 
 
 1. Abra **http://localhost:8080** (pode levar 1 a 2 minutos para abrir) e entre com `admin` / `admin`.
 2. Clique em **Dags** no menu da esquerda.
-3. Na DAG **`aw_dw_criar_estrutura`**: ative o botão ao lado do nome e clique em **Trigger** (▶). Espere ficar verde.
+3. Na DAG **`aw_dw_criar_estrutura`**: ative o botão ao lado do nome e clique em **Trigger**. Espere ficar verde.
 4. Na DAG **`aw_dw_etl_incremental`**: faça o mesmo. A primeira execução é a **carga completa** (cerca de 121 mil itens de venda).
 5. Abra a aba **Graph** da DAG para ver os grupos de tarefas. O resumo da carga fica no log da tarefa **`gerar_evidencias`**.
 
